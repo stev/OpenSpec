@@ -56,9 +56,8 @@
   "postCreateCommand": "corepack enable && corepack prepare pnpm@latest --activate && pnpm install",
 
   // Configure mounts to preserve SSH keys for git operations
-  "mounts": [
-    "source=${localEnv:HOME}${localEnv:USERPROFILE}/.ssh,target=/home/node/.ssh,readonly,type=bind,consistency=cached"
-  ],
+  // "mounts": [
+  // ],
 
   // Set the default user to 'node' (non-root user)
   "remoteUser": "node",
