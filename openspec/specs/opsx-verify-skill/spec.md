@@ -4,6 +4,7 @@
 Define `/opsx:verify` behavior for assessing implementation completeness, correctness, and coherence against change artifacts.
 
 ## Requirements
+
 ### Requirement: Verify Skill Invocation
 The system SHALL provide an `/opsx:verify` skill that validates implementation against change artifacts.
 
@@ -103,7 +104,11 @@ The agent SHALL verify that implementation matches the specifications.
 
 #### Scenario: Removed requirement
 - **WHEN** a requirement sits under `## REMOVED Requirements` in a delta spec
-- **THEN** the agent treats the absence of its implementation as the expected result
+- **THEN** the agent reads the baseline requirement (its body and scenarios in the main spec, matched by normalized name) before searching, rather than searching from the requirement name alone
+- **AND** recovers the baseline from the main spec file's history when that file no longer holds the requirement, for example because an earlier sync already applied the removal
+- **AND** treats a baseline that adds nothing to its own title as unusable, the same as a missing one
+- **AND** marks spec coverage as not verified for the entry, without searching, when no usable baseline can be found or read
+- **AND** treats the absence of an implementation of that baseline behavior as the expected result
 - **AND** does not report it as missing or suggest implementing it
 - **AND** reports it as CRITICAL only if the removed behavior is still present in the codebase
 - **AND** skips scenario coverage for it
@@ -261,3 +266,13 @@ The agent SHALL gracefully handle changes with varying artifact completeness.
 - **AND** do not require or create optional or intentionally skipped artifacts to obtain a passing report
 - **AND** treat verification as advisory: not verified describes missing evidence for an applicable check, not a new archive gate
 - **AND** leave archive checks and user-confirmation behavior unchanged
+
+### Requirement: Ignore Apply lifecycle actions
+
+The `/opsx:verify` skill and command SHALL ignore the `lifecycle` and `lifecycleError` fields of the `openspec instructions apply --json` response it reads for planning context. Verify SHALL NOT run Apply lifecycle actions.
+
+#### Scenario: Apply read includes lifecycle actions
+
+- **WHEN** Verify's apply read includes `lifecycle` or `lifecycleError`
+- **THEN** Verify neither offers nor runs those actions and does not report the lifecycle error
+- **AND** the verification report is unchanged by those fields

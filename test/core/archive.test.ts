@@ -6,7 +6,7 @@ import { MarkdownParser } from '../../src/core/parsers/markdown-parser.js';
 import { findMainSpecStructureIssues } from '../../src/core/parsers/spec-structure.js';
 import { VALIDATION_MESSAGES } from '../../src/core/validation/constants.js';
 import { formatLocalDate } from '../../src/utils/date.js';
-import { promises as fs, realpathSync } from 'fs';
+import { constants as fsConstants, promises as fs, realpathSync } from 'fs';
 import path from 'path';
 import os from 'os';
 
@@ -151,6 +151,31 @@ describe('ArchiveCommand', () => {
       expect(warning).not.toMatch(
         /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u206f]/
       );
+    });
+
+    it('archives x- extension keys without a warning and keeps them byte-for-byte', async () => {
+      const changeName = 'extension-metadata';
+      const changeDir = path.join(tempDir, 'openspec', 'changes', changeName);
+      await fs.mkdir(changeDir, { recursive: true });
+      await fs.writeFile(path.join(changeDir, 'tasks.md'), '- [x] Task 1\n');
+      const metadata =
+        'schema: spec-driven\nx-goal: G-12\nx-tracker:\n  system: linear\n  id: SB-5497\n';
+      await fs.writeFile(path.join(changeDir, '.openspec.yaml'), metadata);
+
+      await archiveCommand.execute(changeName, { yes: true, noValidate: true, json: true });
+
+      const logCalls = (console.log as unknown as { mock: { calls: unknown[][] } }).mock.calls
+        .flat()
+        .map(String);
+      const jsonLine = logCalls.find((entry) => entry.trimStart().startsWith('{'));
+      expect(jsonLine).toBeDefined();
+      expect(JSON.parse(jsonLine!).archive.warnings).toBeUndefined();
+
+      const archiveDir = path.join(tempDir, 'openspec', 'changes', 'archive');
+      const [archived] = await fs.readdir(archiveDir);
+      expect(
+        await fs.readFile(path.join(archiveDir, archived, '.openspec.yaml'), 'utf-8')
+      ).toBe(metadata);
     });
 
     describe('a namespace folder holding nested changes (#1846)', () => {
@@ -619,6 +644,180 @@ describe('ArchiveCommand', () => {
       await expect(fs.readdir(outsideDir)).resolves.toEqual([]);
     });
 
+    it('archives when openspec/changes is a project-owned symlink to another directory', async () => {
+      const changeName = 'linked-change';
+      const docsRepo = realpathSync.native(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-docs-repo-'))
+      );
+      onTestFinished(() => fs.rm(docsRepo, { recursive: true, force: true }));
+      const sharedChanges = path.join(docsRepo, 'changes');
+      const changesLink = path.join(tempDir, 'openspec', 'changes');
+      await fs.rm(changesLink, { recursive: true, force: true });
+      await fs.mkdir(path.join(sharedChanges, changeName), { recursive: true });
+      await fs.writeFile(path.join(sharedChanges, changeName, 'tasks.md'), '- [x] Task 1\n');
+      await fs.symlink(sharedChanges, changesLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+      await archiveCommand.execute(changeName, {
+        yes: true,
+        noValidate: true,
+        skipSpecs: true,
+      });
+
+      await expect(fs.access(path.join(sharedChanges, changeName))).rejects.toThrow();
+      const archived = await fs.readdir(path.join(sharedChanges, 'archive'));
+      expect(archived.some((name) => name.endsWith(`-${changeName}`))).toBe(true);
+    });
+
+    it.each([
+      { linkChanges: true, linkSpecs: false },
+      { linkChanges: false, linkSpecs: true },
+      { linkChanges: true, linkSpecs: true },
+    ])(
+      'applies a spec delta and archives with symlinked changes=$linkChanges specs=$linkSpecs',
+      async ({ linkChanges, linkSpecs }) => {
+        const changeName = 'linked-delta';
+        const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+        const docsRepo = realpathSync.native(
+          await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-docs-repo-'))
+        );
+        onTestFinished(() => fs.rm(docsRepo, { recursive: true, force: true }));
+        const openspecDir = path.join(tempDir, 'openspec');
+        const changesDir = linkChanges ? path.join(docsRepo, 'changes') : path.join(openspecDir, 'changes');
+        const specsDir = linkSpecs ? path.join(docsRepo, 'specs') : path.join(openspecDir, 'specs');
+        if (linkChanges) {
+          await fs.rm(path.join(openspecDir, 'changes'), { recursive: true, force: true });
+          await fs.mkdir(changesDir, { recursive: true });
+          await fs.symlink(changesDir, path.join(openspecDir, 'changes'), linkType);
+        }
+        if (linkSpecs) {
+          await fs.rm(path.join(openspecDir, 'specs'), { recursive: true, force: true });
+          await fs.mkdir(specsDir, { recursive: true });
+          await fs.symlink(specsDir, path.join(openspecDir, 'specs'), linkType);
+        }
+        const deltaDir = path.join(changesDir, changeName, 'specs', 'linked-capability');
+        await fs.mkdir(deltaDir, { recursive: true });
+        await fs.writeFile(
+          path.join(deltaDir, 'spec.md'),
+          `# Linked Capability - Changes
+
+## ADDED Requirements
+
+### Requirement: The system SHALL archive through linked directories
+
+#### Scenario: Linked directories
+- **WHEN** the change is archived
+- **THEN** the delta is applied and the change is archived
+`
+        );
+
+        await archiveCommand.execute(changeName, { yes: true, noValidate: true });
+
+        const mainSpec = await fs.readFile(
+          path.join(specsDir, 'linked-capability', 'spec.md'),
+          'utf-8'
+        );
+        expect(mainSpec).toContain('### Requirement: The system SHALL archive through linked directories');
+        await expect(fs.access(path.join(changesDir, changeName))).rejects.toThrow();
+        const archived = await fs.readdir(path.join(changesDir, 'archive'));
+        const archivedName = archived.find((name) => name.endsWith(`-${changeName}`));
+        expect(archivedName).toBeDefined();
+        await expect(
+          fs.access(path.join(changesDir, 'archive', archivedName!, 'specs', 'linked-capability', 'spec.md'))
+        ).resolves.not.toThrow();
+      }
+    );
+
+    it('archives when the whole openspec directory is a project-owned symlink', async () => {
+      const changeName = 'linked-openspec';
+      const docsRepo = realpathSync.native(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-docs-repo-'))
+      );
+      onTestFinished(() => fs.rm(docsRepo, { recursive: true, force: true }));
+      const sharedOpenspec = path.join(docsRepo, 'openspec');
+      await fs.rm(path.join(tempDir, 'openspec'), { recursive: true, force: true });
+      await fs.mkdir(path.join(sharedOpenspec, 'changes', changeName), { recursive: true });
+      await fs.mkdir(path.join(sharedOpenspec, 'specs'), { recursive: true });
+      await fs.writeFile(
+        path.join(sharedOpenspec, 'changes', changeName, 'tasks.md'),
+        '- [x] Task 1\n'
+      );
+      await fs.symlink(
+        sharedOpenspec,
+        path.join(tempDir, 'openspec'),
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+
+      await archiveCommand.execute(changeName, { yes: true, noValidate: true, skipSpecs: true });
+
+      const archived = await fs.readdir(path.join(sharedOpenspec, 'changes', 'archive'));
+      expect(archived.some((name) => name.endsWith(`-${changeName}`))).toBe(true);
+    });
+
+    it('rejects an archive directory that escapes a symlinked changes directory', async () => {
+      const changeName = 'linked-escape';
+      const docsRepo = realpathSync.native(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-docs-repo-'))
+      );
+      onTestFinished(() => fs.rm(docsRepo, { recursive: true, force: true }));
+      const sharedChanges = path.join(docsRepo, 'changes');
+      const outsideDir = path.join(docsRepo, 'outside');
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fs.rm(path.join(tempDir, 'openspec', 'changes'), { recursive: true, force: true });
+      await fs.mkdir(path.join(sharedChanges, changeName), { recursive: true });
+      await fs.mkdir(outsideDir);
+      await fs.writeFile(path.join(sharedChanges, changeName, 'tasks.md'), '- [x] Task 1\n');
+      await fs.symlink(sharedChanges, path.join(tempDir, 'openspec', 'changes'), linkType);
+      await fs.symlink(outsideDir, path.join(sharedChanges, 'archive'), linkType);
+
+      await expect(
+        archiveCommand.execute(changeName, { yes: true, noValidate: true, skipSpecs: true })
+      ).rejects.toThrow(/outside the OpenSpec root/u);
+      await expect(fs.access(path.join(sharedChanges, changeName))).resolves.not.toThrow();
+      await expect(fs.readdir(outsideDir)).resolves.toEqual([]);
+    });
+
+    it('verifies deltas through a symlinked changes directory on the cross-device fallback', async () => {
+      const changeName = 'linked-exdev';
+      const docsRepo = realpathSync.native(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-docs-repo-'))
+      );
+      onTestFinished(() => fs.rm(docsRepo, { recursive: true, force: true }));
+      const sharedChanges = path.join(docsRepo, 'changes');
+      const deltaDir = path.join(sharedChanges, changeName, 'specs', 'linked-capability');
+      await fs.rm(path.join(tempDir, 'openspec', 'changes'), { recursive: true, force: true });
+      await fs.mkdir(deltaDir, { recursive: true });
+      await fs.writeFile(
+        path.join(deltaDir, 'spec.md'),
+        `## ADDED Requirements
+
+### Requirement: The system SHALL survive EXDEV
+The system SHALL archive.
+
+#### Scenario: Cross device
+- **WHEN** rename fails with EXDEV
+- **THEN** the copy fallback archives the change
+`
+      );
+      await fs.symlink(
+        sharedChanges,
+        path.join(tempDir, 'openspec', 'changes'),
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+
+      const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(
+        Object.assign(new Error('cross-device move'), { code: 'EXDEV' })
+      );
+      try {
+        await archiveCommand.execute(changeName, { yes: true, noValidate: true });
+      } finally {
+        rename.mockRestore();
+      }
+
+      await expect(fs.access(path.join(sharedChanges, changeName))).rejects.toThrow();
+      const archived = await fs.readdir(path.join(sharedChanges, 'archive'));
+      expect(archived.some((name) => name.endsWith(`-${changeName}`))).toBe(true);
+    });
+
     it('archives normally when the project root is reached through a symlink alias', async () => {
       if (process.platform === 'win32') return;
 
@@ -852,6 +1051,11 @@ Then expected result happens`;
       expect(updatedContent).toContain('# test-capability Specification');
       expect(updatedContent).toContain('## Purpose');
       expect(updatedContent).toContain(`created by archiving change ${changeName}`);
+      // A blank line on both sides of every heading, so a new main spec passes
+      // Prettier and markdownlint MD022 as written (#2260).
+      expect(updatedContent).toContain(
+        `## Purpose\n\nTBD - created by archiving change ${changeName}. Update Purpose after archive.\n\n## Requirements\n`
+      );
       expect(updatedContent).toContain('## Requirements');
       expect(updatedContent).toContain('### Requirement: The system SHALL provide test capability');
       expect(updatedContent).toContain('#### Scenario: Basic test');
@@ -1314,6 +1518,37 @@ The system SHALL support logo and backgroundColor fields for gift cards.
 Tracks loyalty points earned and redeemed across the storefront.
 
 ## ADDED Requirements
+
+### Requirement: Earn Points
+The system SHALL award loyalty points on each completed order.
+
+#### Scenario: Order completes
+- **WHEN** an order completes
+- **THEN** points are credited to the customer
+`;
+      await fs.writeFile(path.join(changeSpecDir, 'spec.md'), specContent);
+
+      await archiveCommand.execute(changeName, { yes: true, noValidate: true });
+
+      const mainSpecPath = path.join(tempDir, 'openspec', 'specs', 'loyalty', 'spec.md');
+      const updatedContent = await fs.readFile(mainSpecPath, 'utf-8');
+      expect(updatedContent).toContain(
+        '## Purpose\n\nTracks loyalty points earned and redeemed across the storefront.\n\n## Requirements\n'
+      );
+      expect(updatedContent).not.toContain('TBD - created by archiving change');
+      expect(updatedContent).toContain('### Requirement: Earn Points');
+    });
+
+    it('should carry a closed delta Purpose heading into a new main spec (issue #2145)', async () => {
+      const changeName = 'new-spec-with-closed-purpose';
+      const changeSpecDir = path.join(tempDir, 'openspec', 'changes', changeName, 'specs', 'loyalty');
+      await fs.mkdir(changeSpecDir, { recursive: true });
+
+      const specContent = `## Purpose ##
+
+Tracks loyalty points earned and redeemed across the storefront.
+
+## ADDED Requirements ##
 
 ### Requirement: Earn Points
 The system SHALL award loyalty points on each completed order.
@@ -3466,6 +3701,59 @@ The system SHALL do B differently.
       expect(archives.some(a => a.includes(changeName))).toBe(false);
     });
 
+    it('should abort instead of dropping a block when the target spec duplicates a requirement as ###Requirement:', async () => {
+      const changeName = 'unspaced-duplicate-target';
+      const changeDir = path.join(tempDir, 'openspec', 'changes', changeName);
+      const changeSpecDir = path.join(changeDir, 'specs', 'delta-target');
+      await fs.mkdir(changeSpecDir, { recursive: true });
+
+      const mainSpecDir = path.join(tempDir, 'openspec', 'specs', 'delta-target');
+      await fs.mkdir(mainSpecDir, { recursive: true });
+      const malformedMain = `# delta-target Specification
+
+## Purpose
+Delta target purpose.
+
+## Requirements
+
+###Requirement: A
+The system SHALL do A one way.
+
+#### Scenario: A first
+- **WHEN** foo
+- **THEN** bar
+
+### Requirement: A
+The system SHALL do A another way.
+
+#### Scenario: A second
+- **WHEN** baz
+- **THEN** qux
+`;
+      await fs.writeFile(path.join(mainSpecDir, 'spec.md'), malformedMain);
+
+      const deltaContent = `# Delta Target Changes
+
+## MODIFIED Requirements
+
+### Requirement: A
+The system SHALL do A differently.
+
+#### Scenario: A changes
+- **WHEN** foo changes
+- **THEN** bar changes`;
+      await fs.writeFile(path.join(changeSpecDir, 'spec.md'), deltaContent);
+
+      await archiveCommand.execute(changeName, { yes: true, noValidate: true });
+
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('delta-target: target spec is structurally invalid and cannot be updated until fixed:')
+      );
+      expect(console.log).toHaveBeenCalledWith('Aborted. No files were changed.');
+      const still = await fs.readFile(path.join(mainSpecDir, 'spec.md'), 'utf-8');
+      expect(still).toBe(malformedMain);
+    });
+
     it('should require MODIFIED to reference the NEW header when a rename exists (error format)', async () => {
       const changeName = 'rename-modify-new-header';
       const changeDir = path.join(tempDir, 'openspec', 'changes', changeName);
@@ -5055,6 +5343,128 @@ The system SHALL do the thing differently.
       expect(process.exitCode).toBe(1);
       await expect(fs.readFile(path.join(mainSpecDir, 'spec.md'), 'utf-8')).resolves.toBe(spec);
       expect(console.log).toHaveBeenCalledWith(expect.stringContaining(named));
+    });
+
+    it.each([
+      {
+        what: 'a wrapped statement',
+        statement: ['The system SHALL accept', '<args> and pass them on.'],
+        scenario: ['- **WHEN** it runs', '- **THEN** the args are passed'],
+      },
+      {
+        what: 'a statement that opens with a tag-like word',
+        statement: ['<args> are accepted and passed on, as the system SHALL do.'],
+        scenario: ['- **WHEN** it runs', '- **THEN** the args are passed'],
+      },
+      {
+        what: 'a wrapped scenario bullet',
+        statement: ['The system SHALL provide a legacy layer to existing consumers.'],
+        scenario: ['- **WHEN** it runs with', '<args> as given', '- **THEN** the args are passed'],
+      },
+      {
+        what: 'a wrapped nested bullet',
+        statement: ['The system SHALL provide a legacy layer to existing consumers.'],
+        scenario: ['- **WHEN** it runs', '  - with nested detail', '    wrapped here', '<args> as given', '- **THEN** the args are passed'],
+      },
+      {
+        what: 'a deeply indented tag in a bullet',
+        statement: ['The system SHALL provide a legacy layer to existing consumers.'],
+        scenario: ['- **WHEN** it runs', '      <tag>', 'as given', '- **THEN** the args are passed'],
+      },
+      {
+        what: 'a wrapped quoted bullet',
+        statement: ['The system SHALL provide a legacy layer to existing consumers.'],
+        scenario: ['- **WHEN** it runs', '- > quoted', 'as given', '- **THEN** the args are passed'],
+      },
+      {
+        what: 'a wrapped code-span bullet',
+        statement: ['The system SHALL provide a legacy layer to existing consumers.'],
+        scenario: ['- **WHEN** it runs', '- ```x``` inline', 'as given', '- **THEN** the args are passed'],
+      },
+    ])('retires a spec when $what has a line starting with `<` (#2211)', async ({ what, statement, scenario }) => {
+      // Only HTML blocks of CommonMark kinds 1-6 may interrupt a paragraph, and
+      // `<args>` opens none, so the line is part of the sentence above it.
+      const changeName = `retire-angle-${what.split(' ').slice(1, 3).join('-')}`;
+      await createChange(changeName, 'legacy-layer', REMOVE_ALL);
+      const mainSpecDir = path.join(tempDir, 'openspec', 'specs', 'legacy-layer');
+      await fs.mkdir(mainSpecDir, { recursive: true });
+      await fs.writeFile(
+        path.join(mainSpecDir, 'spec.md'),
+        [
+          '# legacy-layer Specification',
+          '',
+          '## Purpose',
+          PURPOSE,
+          '',
+          '## Requirements',
+          '',
+          '### Requirement: The system SHALL provide a legacy layer',
+          ...statement,
+          '',
+          '#### Scenario: Layer is available',
+          ...scenario,
+          '',
+        ].join('\n')
+      );
+
+      await archiveCommand.execute(changeName, { yes: true });
+
+      await expect(fs.access(path.join(mainSpecDir, 'spec.md'))).rejects.toThrow();
+    });
+
+    it.each([
+      { what: 'a div in the statement', statement: ['The system SHALL provide a legacy layer.', '<div>escrow keys live in the legacy vault</div>'], scenario: [] },
+      { what: 'a comment in the statement', statement: ['The system SHALL provide a legacy layer.', '<!-- escrow keys live in the legacy vault -->'], scenario: [] },
+      { what: 'a standalone tag opening the statement', statement: ['<escrow-note>', 'The system SHALL provide a legacy layer.'], scenario: [] },
+      { what: 'a details block under the bullets', statement: ['The system SHALL provide a legacy layer.'], scenario: ['<details>escrow keys live in the legacy vault</details>'] },
+      { what: 'a tag after a starred break', statement: ['The system SHALL provide a legacy layer.', '***', '<escrow-note>'], scenario: [] },
+      { what: 'a tag after a spaced break', statement: ['The system SHALL provide a legacy layer.', '* * *', '<escrow-note>'], scenario: [] },
+      { what: 'a tag after an indented code line', statement: ['The system SHALL provide a legacy layer.', '', '    sample', '<escrow-note>'], scenario: [] },
+      { what: 'a tag after an HTML bullet', statement: ['The system SHALL provide a legacy layer.'], scenario: ['- <div>note</div>', '<escrow-note>'] },
+      { what: 'a tag after a standalone-tag bullet', statement: ['The system SHALL provide a legacy layer.'], scenario: ['- <note-block>', '<escrow-note>'] },
+      { what: 'a tag after an indented HTML line', statement: ['The system SHALL provide a legacy layer.'], scenario: ['- <div>', '  note', '<escrow-note>'] },
+      { what: 'a tag after a break bullet', statement: ['The system SHALL provide a legacy layer.'], scenario: ['- ***', '<escrow-note>'] },
+      { what: 'a tag after an indented-code bullet', statement: ['The system SHALL provide a legacy layer.'], scenario: ['-     npm run legacy', '<escrow-note>'] },
+      { what: 'a tag after a quoted tag', statement: ['The system SHALL provide a legacy layer.', '', '> <aside>', '<escrow-note>'], scenario: [] },
+      { what: 'a tag after an empty quote', statement: ['The system SHALL provide a legacy layer.', '', '>', '<escrow-note>'], scenario: [] },
+      { what: 'a tag after an empty item', statement: ['The system SHALL provide a legacy layer.'], scenario: ['1. ', '<escrow-note>'] },
+      { what: 'a tag after a nested HTML item', statement: ['The system SHALL provide a legacy layer.'], scenario: ['  - <div>', '    note', '<escrow-note>'] },
+      { what: 'a tag after two lines of bullet code', statement: ['The system SHALL provide a legacy layer.'], scenario: ['-     npm run legacy', '      npm run cleanup', '<escrow-note>'] },
+      { what: 'a tag after a bare marker', statement: ['The system SHALL provide a legacy layer.', '', '-', '<escrow-note>'], scenario: [] },
+      { what: 'a tag after a tabbed code bullet', statement: ['The system SHALL provide a legacy layer.'], scenario: ['-   \tnpm run legacy', '<escrow-note>'] },
+      { what: 'a tag alone on a wrapped line', statement: ['The system SHALL accept', '<escrow-note>', 'and pass it on.'], scenario: [] },
+      { what: 'a tag after a nested break', statement: ['The system SHALL provide a legacy layer.'], scenario: ['- * * *', '<escrow-note>'] },
+    ])('still refuses $what (#2211)', async ({ what, statement, scenario }) => {
+      // An HTML block is the author's own content, not the statement or a
+      // scenario, so deleting the file would take it unmentioned.
+      const changeName = `retire-html-${what.split(' ')[1]}`;
+      await createChange(changeName, 'legacy-layer', REMOVE_ALL);
+      const mainSpecDir = path.join(tempDir, 'openspec', 'specs', 'legacy-layer');
+      await fs.mkdir(mainSpecDir, { recursive: true });
+      const spec = [
+        '# legacy-layer Specification',
+        '',
+        '## Purpose',
+        PURPOSE,
+        '',
+        '## Requirements',
+        '',
+        '### Requirement: The system SHALL provide a legacy layer',
+        ...statement,
+        '',
+        '#### Scenario: Layer is available',
+        '- **WHEN** a consumer imports the layer',
+        '- **THEN** the legacy layer is available',
+        ...scenario,
+        '',
+      ].join('\n');
+      await fs.writeFile(path.join(mainSpecDir, 'spec.md'), spec);
+
+      await archiveCommand.execute(changeName, { yes: true });
+
+      expect(process.exitCode).toBe(1);
+      await expect(fs.readFile(path.join(mainSpecDir, 'spec.md'), 'utf-8')).resolves.toBe(spec);
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('escrow'));
     });
 
     it.each([
@@ -7664,12 +8074,15 @@ The system SHALL provide a new behavior.
         });
 
         await expect(archiveCommand.execute(changeName, { yes: true })).rejects.toThrow(
-          /Path is outside the allowed directory/
+          /changed while archive was securing it for retirement/
         );
 
         expect((await fs.lstat(linkedSpec)).isSymbolicLink()).toBe(true);
         expect(await fs.readlink(linkedSpec)).toBe(shared);
-        await expect(fs.readFile(shared, 'utf-8')).resolves.toBe(mainSpec('a-layer'));
+        // The link is back, and the update that landed on its target while the
+        // retirement was in flight is still there - restoring the link must not
+        // write through it.
+        await expect(fs.readFile(shared, 'utf-8')).resolves.toBe('concurrent update\n');
         await expect(fs.access(changeDir)).resolves.not.toThrow();
       }
     );
@@ -7713,11 +8126,31 @@ The system SHALL provide a new behavior.
         });
 
         await expect(archiveCommand.execute(changeName, { yes: true })).rejects.toThrow(
-          /Path is outside the allowed directory/
+          /A concurrent file appeared at/
         );
 
-        expect((await fs.lstat(linkedSpec)).isSymbolicLink()).toBe(true);
-        expect(await fs.readlink(linkedSpec)).toBe(shared);
+        // The occupant that appeared at the link's path is left exactly as it
+        // was found; the displaced link is retained beside it instead.
+        // O_NOFOLLOW makes the open itself fail if the path is a link again, so
+        // one handle both proves the occupant is a regular file and carries its
+        // bytes - no second lookup that could land on a different file.
+        const occupant = await fs.open(
+          linkedSpec,
+          fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
+        );
+        try {
+          expect((await occupant.stat()).isFile()).toBe(true);
+          await expect(occupant.readFile('utf-8')).resolves.toBe('concurrent occupant\n');
+        } finally {
+          await occupant.close();
+        }
+        const retained = (await fs.readdir(path.dirname(linkedSpec))).find((name) =>
+          name.includes('.openspec-retire-')
+        );
+        expect(retained).toBeDefined();
+        expect(
+          (await fs.lstat(path.join(path.dirname(linkedSpec), retained!))).isSymbolicLink()
+        ).toBe(true);
         await expect(fs.readFile(shared, 'utf-8')).resolves.toBe(mainSpec('a-layer'));
         await expect(fs.access(changeDir)).resolves.not.toThrow();
       }
@@ -7774,7 +8207,7 @@ The system SHALL provide a new behavior.
         });
 
         await expect(archiveCommand.execute(changeName, { yes: true })).rejects.toThrow(
-          /Path is outside the allowed directory/
+          /permission denied/
         );
 
         await expect(fs.readFile(shared, 'utf-8')).resolves.toBe(original);
@@ -8173,10 +8606,12 @@ The system SHALL provide a new behavior.
         await archiveCommand.execute(changeName, { yes: true, json: true });
 
         const payload = JSON.parse(lastJsonPayload());
-        expect(payload.archive).toBeNull();
-        expect(payload.status[0].message).toContain('Path is outside the allowed directory');
-        expect((await fs.lstat(path.join(mainSpecDir, 'spec.md'))).isSymbolicLink()).toBe(true);
-        // The shared file really is still there.
+        expect(payload.archive.specsUpdated).toBe(true);
+        const notes = payload.archive.warnings.join('\n');
+        expect(notes).toContain('openspec/specs/legacy-layer/spec.md');
+        expect(notes).not.toContain('shared-legacy.md');
+        // The link is gone, and the shared file it pointed at really is still there.
+        await expect(fs.lstat(path.join(mainSpecDir, 'spec.md'))).rejects.toThrow();
         await expect(fs.readFile(shared, 'utf-8')).resolves.toContain('### Requirement:');
       }
     );
@@ -8972,7 +9407,7 @@ This change exists to document greeting behavior thoroughly for the team, which 
       expect(mainSpec).not.toMatch(/^#+\s+Spec Delta\s*$/m);
       // The delta's title did not displace the Purpose archive carries over.
       expect(mainSpec).toContain(
-        '## Purpose\nLets users assemble widgets from parts in a repeatable way.'
+        '## Purpose\n\nLets users assemble widgets from parts in a repeatable way.'
       );
       expect(mainSpec).toContain('### Requirement: User can build a widget');
     });

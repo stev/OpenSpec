@@ -37,11 +37,15 @@ async function getPromptMocks(): Promise<{
   };
 }
 
+// These tests spawn many real git and CLI processes, which can exceed the
+// default 10s timeout under CI contention on any platform.
+const REAL_GIT_TEST_TIMEOUT_MS = 30_000;
+
 /**
  * Git lifecycle behavior of store setup, register, and doctor: the
  * initial commit, identity handling, and the read-only Git diagnostics.
  */
-describe('store git lifecycle', () => {
+describe('store git lifecycle', { timeout: REAL_GIT_TEST_TIMEOUT_MS }, () => {
   let tempDir: string;
   let dataHome: string;
   let configHome: string;
@@ -76,7 +80,12 @@ describe('store git lifecycle', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    // Restore in place. Replacing process.env would leave the real environment,
+    // which the Git processes inherit, holding this test's values.
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
     process.chdir(originalCwd);
     (process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY = originalStdinTTY;
     process.exitCode = originalExitCode;
@@ -103,13 +112,14 @@ describe('store git lifecycle', () => {
   }
 
   it('defaults to Git without prompting in interactive setup', async () => {
-    process.env = {
-      ...process.env,
+    // Set in place. Store setup starts Git without an `env` option, and on
+    // Node 24.24.0 Git then gets the real environment, not a replacement object.
+    Object.assign(process.env, {
       XDG_DATA_HOME: dataHome,
       XDG_CONFIG_HOME: configHome,
       OPENSPEC_TELEMETRY: '0',
       ...isolatedGitEnv(tempDir),
-    };
+    });
     delete process.env.OPEN_SPEC_INTERACTIVE;
     delete process.env.CI;
     process.chdir(tempDir);

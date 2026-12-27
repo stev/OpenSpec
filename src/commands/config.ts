@@ -5,26 +5,25 @@ import * as path from 'node:path';
 import {
   getGlobalConfigPath,
   getGlobalConfig,
-  isConfigRootObject,
   isGlobalConfigUnreadable,
   saveGlobalConfig,
   GlobalConfig,
 } from '../core/global-config.js';
 import type { Profile, Delivery } from '../core/global-config.js';
 import {
-  getNestedValue,
   setNestedValue,
   deleteNestedValue,
   coerceValue,
-  formatValueYaml,
   validateConfigKeyPath,
   hasUnsafeKeySegment,
   validateConfig,
   DEFAULT_CONFIG,
 } from '../core/config-schema.js';
 import { CORE_WORKFLOWS, ALL_WORKFLOWS, getProfileWorkflows } from '../core/profiles.js';
-import { OPENSPEC_DIR_NAME } from '../core/config.js';
+import { OPENSPEC_DIR_NAME } from '../core/project-dir.js';
 import { asErrorMessage, isPromptCancellationError } from './shared-output.js';
+
+export { configPathCommand, configListCommand, configGetCommand } from './config-read.js';
 
 type EditorOutcome =
   | { code: number | null; signal: NodeJS.Signals | null }
@@ -147,7 +146,7 @@ function reportEditorFailure(editor: string, outcome: EditorOutcome): void {
   }
 }
 
-type ProfileAction = 'both' | 'delivery' | 'workflows' | 'keep';
+type ProfileAction = 'workflows' | 'keep';
 
 /**
  * A config file that exists but cannot be parsed is still the user's file:
@@ -345,66 +344,6 @@ function printConfigProfileApplyGuidance(): void {
   console.log('Config updated. Run `openspec update` in your projects to apply.');
 }
 
-export function configPathCommand(): void {
-  console.log(getGlobalConfigPath());
-}
-
-export function configListCommand(options: { json?: boolean }): void {
-  const config = getGlobalConfig();
-
-  if (options.json) {
-    console.log(JSON.stringify(config, null, 2));
-  } else {
-    // Read raw config to determine which values are explicit vs defaults
-    const configPath = getGlobalConfigPath();
-    let rawConfig: Record<string, unknown> = {};
-    try {
-      if (fs.existsSync(configPath)) {
-        const parsed: unknown = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-        // A non-object root holds no explicit settings, and reading a key
-        // off `null` would crash this read-only command.
-        if (isConfigRootObject(parsed)) {
-          rawConfig = parsed as Record<string, unknown>;
-        }
-      }
-    } catch {
-      // If reading fails, treat all as defaults
-    }
-
-    console.log(formatValueYaml(config));
-
-    // Annotate profile settings
-    const profileSource = rawConfig.profile !== undefined ? '(explicit)' : '(default)';
-    const deliverySource = rawConfig.delivery !== undefined ? '(explicit)' : '(default)';
-    console.log(`\nProfile settings:`);
-    console.log(`  profile: ${config.profile} ${profileSource}`);
-    console.log(`  delivery: ${config.delivery} ${deliverySource}`);
-    if (config.profile === 'core') {
-      console.log(`  workflows: ${CORE_WORKFLOWS.join(', ')} (from core profile)`);
-    } else if (config.workflows && config.workflows.length > 0) {
-      console.log(`  workflows: ${config.workflows.join(', ')} (explicit)`);
-    } else {
-      console.log(`  workflows: (none)`);
-    }
-  }
-}
-
-export function configGetCommand(key: string): void {
-  const config = getGlobalConfig();
-  const value = getNestedValue(config as Record<string, unknown>, key);
-
-  if (value === undefined) {
-    process.exitCode = 1;
-    return;
-  }
-
-  if (typeof value === 'object' && value !== null) {
-    console.log(JSON.stringify(value));
-  } else {
-    console.log(String(value));
-  }
-}
-
 export function configSetCommand(key: string, value: string, options: { string?: boolean; allowUnknown?: boolean }): void {
   const allowUnknown = Boolean(options.allowUnknown);
   const keyValidation = validateConfigKeyPath(key);
@@ -447,7 +386,16 @@ export function configSetCommand(key: string, value: string, options: { string?:
   const displayValue =
     typeof coercedValue === 'string' ? `"${coercedValue}"` : String(coercedValue);
   console.log(`Set ${key} = ${displayValue}`);
+  if (key === 'delivery') {
+    // Still accepted, so `config set delivery skills && openspec update` from
+    // the 1.x notice keeps working.
+    console.log(DELIVERY_RETIRED_NOTE);
+  }
 }
+
+/** What `delivery` means now that every tool gets skills only. */
+export const DELIVERY_RETIRED_NOTE =
+  'Note: delivery no longer changes anything; OpenSpec 2.0 installs skills only.';
 
 export function configUnsetCommand(key: string): void {
   if (refuseUnreadableConfig()) {
@@ -549,13 +497,13 @@ export async function configEditCommand(): Promise<void> {
   }
 }
 
-export async function configProfileCommand(preset?: string): Promise<void> {
+export async function configProfileCommand(name?: string): Promise<void> {
   if (refuseUnreadableConfig()) {
     return;
   }
 
-  // Preset shortcut: `openspec config profile core`
-  if (preset === 'core') {
+  // Shortcut: `openspec config profile core`
+  if (name === 'core') {
     const config = getGlobalConfig();
     config.profile = 'core';
     config.workflows = [...CORE_WORKFLOWS];
@@ -565,8 +513,8 @@ export async function configProfileCommand(preset?: string): Promise<void> {
     return;
   }
 
-  if (preset) {
-    console.error(`Error: Unknown profile preset "${preset}". Available presets: core`);
+  if (name) {
+    console.error(`Error: Unknown profile "${name}". Available profiles: core`);
     process.exitCode = 1;
     return;
   }
@@ -587,25 +535,13 @@ export async function configProfileCommand(preset?: string): Promise<void> {
     const currentState = resolveCurrentProfileState(config);
 
     console.log(chalk.bold('\nCurrent profile settings'));
-    console.log(`  Delivery: ${currentState.delivery}`);
     console.log(`  Workflows: ${formatWorkflowSummary(currentState.workflows, currentState.profile)}`);
-    console.log(chalk.dim('  Delivery = where workflows are installed (skills, commands, or both)'));
     console.log(chalk.dim('  Workflows = which actions are available (propose, explore, apply, etc.)'));
     console.log();
 
     const action = await select<ProfileAction>({
       message: 'What do you want to configure?',
       choices: [
-        {
-          value: 'both',
-          name: 'Delivery and workflows',
-          description: 'Update install mode and available actions together',
-        },
-        {
-          value: 'delivery',
-          name: 'Delivery only',
-          description: 'Change where workflows are installed',
-        },
         {
           value: 'workflows',
           name: 'Workflows only',
@@ -632,38 +568,7 @@ export async function configProfileCommand(preset?: string): Promise<void> {
     };
     let workflowSelectionChanged = false;
 
-    if (action === 'both' || action === 'delivery') {
-      const deliveryChoices: { value: Delivery; name: string; description: string }[] = [
-        {
-          value: 'both' as Delivery,
-          name: 'Both (skills + commands)',
-          description: 'Install workflows as both skills and slash commands',
-        },
-        {
-          value: 'skills' as Delivery,
-          name: 'Skills only',
-          description: 'Install workflows only as skills',
-        },
-        {
-          value: 'commands' as Delivery,
-          name: 'Commands only',
-          description: 'Install workflows only as slash commands',
-        },
-      ];
-      for (const choice of deliveryChoices) {
-        if (choice.value === currentState.delivery) {
-          choice.name += ' [current]';
-        }
-      }
-
-      nextState.delivery = await select<Delivery>({
-        message: 'Delivery mode (how workflows are installed):',
-        choices: deliveryChoices,
-        default: currentState.delivery,
-      });
-    }
-
-    if (action === 'both' || action === 'workflows') {
+    if (action === 'workflows') {
       const formatWorkflowChoice = (workflow: string) => {
         const metadata = WORKFLOW_PROMPT_META[workflow] ?? {
           name: workflow,

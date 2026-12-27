@@ -3,10 +3,11 @@ import { createRequire } from 'module';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync, promises as fs } from 'fs';
-import { AI_TOOLS, TOOL_ID_ALIASES } from '../core/config.js';
 import type { ArchiveOptions } from '../core/archive.js';
+import type { LifecycleActionsOptions } from '../commands/lifecycle.js';
 import { registerSpecCommand } from './commands/spec.js';
 import { registerConfigCommand } from './commands/config.js';
+import { registerPresetCommand } from './commands/preset.js';
 import { registerSchemaCommand } from './commands/schema.js';
 import { registerStoreCommand } from './commands/store.js';
 import { registerDoctorCommand } from './commands/doctor.js';
@@ -68,6 +69,17 @@ async function failWithError(
   process.exitCode = process.exitCode ?? 1;
 }
 
+/** Reports an error from a deprecated `openspec change` command. */
+async function failChangeCommand(error: unknown, json: boolean | undefined): Promise<void> {
+  const { isPresetError } = await import('../core/presets/errors.js');
+  if (isPresetError(error)) {
+    await failWithError(error, { enabled: json });
+    return;
+  }
+  console.error(`Error: ${(error as Error).message}`);
+  process.exitCode = 1;
+}
+
 const program = new Command();
 const require = createRequire(import.meta.url);
 const { version } = require('../../package.json');
@@ -124,6 +136,14 @@ export function isCompletionRun(commandPath: string): boolean {
 }
 
 /**
+ * True for the hidden `__complete` resolver alone. It runs on every Tab press,
+ * so the hooks skip telemetry and the completion tip for it entirely.
+ */
+export function isTabCompletionRun(commandPath: string): boolean {
+  return commandPath === '__complete';
+}
+
+/**
  * True when the first-run completions tip must be deferred rather than shown.
  *
  * Deferring keeps the tip unconsumed, so it still reaches the user on a later
@@ -158,7 +178,7 @@ program
       buildVersionReportLines,
     } = await import('../core/version-check.js');
     const install = getCliInstallInfo();
-    const update = options.check ? await checkForCliUpdate() : undefined;
+    const update = options.check ? await checkForCliUpdate({ requested: true }) : undefined;
     const command = update?.status === 'available' ? getCliUpdateCommand(install) : null;
     const output = {
       schemaVersion: 1,
@@ -196,6 +216,13 @@ program.hook('preAction', async (thisCommand, actionCommand) => {
     process.env.NO_COLOR = '1';
   }
 
+  // `__complete` runs on every Tab press, with stderr sent to /dev/null by the
+  // generated scripts. Tracking it would hold each press open for the request,
+  // and the first-run notice would be marked seen without anyone reading it.
+  if (isTabCompletionRun(getCommandPath(actionCommand))) {
+    return;
+  }
+
   // Show first-run telemetry notice (if not seen). It's written to stderr, so it
   // never pollutes stdout — but --json runs still defer it (see isJsonRun) so the
   // very first invocation stays free of any incidental output on either stream.
@@ -210,6 +237,12 @@ program.hook('preAction', async (thisCommand, actionCommand) => {
 
 // Shutdown telemetry after command completes
 program.hook('postAction', async (_thisCommand, actionCommand) => {
+  // Nothing to flush (preAction tracked nothing), and the tip is always
+  // deferred for completion runs, so skip loading either module.
+  if (isTabCompletionRun(getCommandPath(actionCommand))) {
+    return;
+  }
+
   // Show the first-run shell-completions tip (on stderr, so piped stdout stays
   // clean). postAction, not preAction: the tip trails the command's own output
   // instead of pushing an error message or `init`'s setup summary down the
@@ -229,25 +262,27 @@ program.hook('postAction', async (_thisCommand, actionCommand) => {
   }
 });
 
-const availableToolIds = AI_TOOLS
-  .filter((tool) => tool.skillsDir || tool.globalSkillsDir)
-  .map((tool) => tool.value);
-const toolAliasNote = Object.entries(TOOL_ID_ALIASES)
-  .map(([retired, current]) => `${retired} (now ${current})`)
-  .join(', ');
-const toolsOptionDescription = `Configure AI tools non-interactively. Use "all", "none", or a comma-separated list of: ${availableToolIds.join(', ')}. Also accepted: ${toolAliasNote}`;
+function initToolsHelp(): string {
+  const require = createRequire(import.meta.url);
+  const { AI_TOOLS, TOOL_ID_ALIASES } = require('../core/config.js') as typeof import('../core/config.js');
+  const ids = AI_TOOLS.map(tool => tool.value).join(', ');
+  const aliases = Object.entries(TOOL_ID_ALIASES).map(([old, id]) => `${old} (now ${id})`);
+  return `\nUse "all", "none", or a comma-separated list of: ${ids}. Also accepted: ${aliases.join(', ')}.`;
+}
 
 program
   .command('init [path]')
   .description('Initialize OpenSpec in your project')
-  .option('--tools <tools>', toolsOptionDescription)
+  .option('--tools <tools>', 'Configure all, none, or a comma-separated list of tool IDs')
+  .addHelpText('after', initToolsHelp)
   .option('--language <language>', 'Write new OpenSpec artifacts in this language')
-  .option('--force', 'Auto-cleanup legacy files without prompting')
+  .option('--force', 'Clean up legacy files and discard affected global skill edits without prompting')
   .option('--profile <profile>', 'Override global config profile (core or custom)')
   .option('--no-animation', 'Show a static welcome screen instead of the animated one')
   .option('--copilot-cloud', 'Set up GitHub Copilot cloud coding-agent files without prompting')
   .option('--no-copilot-cloud', 'Skip GitHub Copilot cloud coding-agent files without prompting')
-  .action(async (targetPath = '.', options?: { tools?: string; language?: string; force?: boolean; profile?: string; animation?: boolean; copilotCloud?: boolean }) => {
+  .option('--scope <scope>', 'Where the skills go: global (this machine, for every project) or project')
+  .action(async (targetPath = '.', options?: { tools?: string; language?: string; force?: boolean; profile?: string; animation?: boolean; copilotCloud?: boolean; scope?: string }) => {
     try {
       // Validate that the path is a valid directory
       const resolvedPath = path.resolve(targetPath);
@@ -276,6 +311,7 @@ program
         profile: options?.profile,
         animation: options?.animation,
         copilotCloud: options?.copilotCloud,
+        scope: options?.scope,
       });
       await initCommand.execute(targetPath);
     } catch (error) {
@@ -308,9 +344,37 @@ program
 program
   .command('update [path]')
   .description('Update OpenSpec instruction files')
-  .option('--force', 'Force update even when tools are up to date')
-  .action(async (targetPath = '.', options?: { force?: boolean }) => {
+  .option('--force', 'Rewrite current skills and discard affected global skill edits without prompting')
+  .option('--dry-run', 'Report what the update would change without writing anything')
+  .option('--json', 'With --dry-run, print the planned changes as JSON')
+  .action(
+    async (
+      targetPath = '.',
+      options?: { force?: boolean; dryRun?: boolean; json?: boolean }
+    ) => {
     try {
+      if (options?.json && !options?.dryRun) {
+        console.error('--json is only available with --dry-run.');
+        process.exitCode = 1;
+        return;
+      }
+
+      // A dry run reports the plan and nothing else: no network check, no
+      // upgrade prompt, no output that would break --json. Its `asks` therefore
+      // excludes the CLI upgrade prompt below.
+      if (options?.dryRun) {
+        const [{ UpdateCommand }, { formatUpdatePlan }] = await Promise.all([
+          import('../core/update.js'),
+          import('../core/update-plan.js'),
+        ]);
+        const plan = await new UpdateCommand({
+          force: options?.force,
+          dryRun: true,
+        }).plan(targetPath);
+        console.log(options?.json ? JSON.stringify(plan, null, 2) : formatUpdatePlan(plan));
+        return;
+      }
+
       const [
         {
           getInstallDir,
@@ -382,6 +446,34 @@ program
       } else if (latestVersion) {
         displayCliUpdateNote(latestVersion, targetPath);
       }
+
+      // Once per machine, a package-manager user hears the standalone install
+      // exists. Offered, never pushed; deferred when stderr is not a terminal.
+      const { maybeShowStandaloneTip } = await import('../core/standalone-tip.js');
+      await maybeShowStandaloneTip({ silent: !process.stderr.isTTY });
+    } catch (error) {
+      // The --json dry run follows the agent contract: exactly one JSON
+      // document on stdout, even on failure.
+      // failWithError sets the exit code. Returning instead of process.exit()
+      // lets piped stdout drain - an exit can cut the JSON document short where
+      // pipes are asynchronous (macOS, Windows) - and keeps commander's
+      // postAction telemetry flush, as the upgrade paths above already do.
+      await failWithError(error, {
+        enabled: options?.dryRun && options?.json,
+        payload: { changes: [], notes: [], failures: [], asks: false },
+        fallbackCode: 'update_error',
+      });
+    }
+    }
+  );
+
+program
+  .command('install [version]')
+  .description('Install the standalone openspec, which runs without Node.js (latest release unless [version] is given)')
+  .action(async (version?: string) => {
+    try {
+      const { installStandalone } = await import('../commands/install-standalone.js');
+      await installStandalone({ version });
     } catch (error) {
       await failWithError(error);
       process.exit(1);
@@ -488,8 +580,7 @@ changeCmd
       const changeCommand = new ChangeCommand();
       await changeCommand.show(changeName, options);
     } catch (error) {
-      console.error(`Error: ${(error as Error).message}`);
-      process.exitCode = 1;
+      await failChangeCommand(error, options?.json);
     }
   });
 
@@ -527,14 +618,17 @@ changeCmd
       // a routine outcome, not an error: a change that fails validation.
       await changeCommand.validate(changeName, options);
     } catch (error) {
-      console.error(`Error: ${(error as Error).message}`);
-      process.exitCode = 1;
+      await failChangeCommand(error, options?.json);
     }
   });
 
 program
   .command('archive [change-name]')
   .description('Archive a completed change and update main specs')
+  .addHelpText(
+    'after',
+    "\nWhen working with an AI agent, use the archive skill. The CLI's deterministic spec merge is in maintenance mode. Existing CLI workflows remain supported.\nSee https://github.com/Fission-AI/OpenSpec/issues/2033."
+  )
   .option('-y, --yes', 'Skip confirmation prompts')
   .option('--skip-specs', 'Skip spec update operations (useful for infrastructure, tooling, or doc-only changes)')
   .option('--no-validate', 'Skip validation (not recommended, requires confirmation)')
@@ -554,6 +648,7 @@ program
 
 registerSpecCommand(program);
 registerConfigCommand(program);
+registerPresetCommand(program);
 registerSchemaCommand(program);
 registerStoreCommand(program);
 registerDoctorCommand(program);
@@ -734,18 +829,33 @@ program
 // Instructions command
 program
   .command('instructions [artifact]')
-  .description('Output enriched instructions for artifacts, apply, or archive')
+  .description('Output enriched instructions for artifacts, create, apply, or archive')
   .option('--change <id>', 'Change name')
   .option('--schema <name>', 'Schema override (auto-detected from config.yaml)')
+  .option('--preset <name>', 'Linked preset to use, for create (default: the first linked preset)')
   .option('--json', 'Output as JSON')
   .option('--store <id>', STORE_OPTION_DESCRIPTION)
   .addOption(hiddenStorePathOption())
   .action(async (artifactId: string | undefined, options: InstructionsOptions) => {
     try {
-      const { applyInstructionsCommand, archiveInstructionsCommand, instructionsCommand } =
-        await import('../commands/workflow/instructions.js');
+      const {
+        applyInstructionsCommand,
+        archiveInstructionsCommand,
+        createInstructionsCommand,
+        instructionsCommand,
+      } = await import('../commands/workflow/instructions.js');
       // Workflow instruction surfaces are reserved command branches, not artifacts.
-      if (artifactId === 'apply') {
+      // `create` takes no --change, so with that flag it stays an artifact read
+      // (custom schemas may define an artifact named `create`).
+      const isCreate = artifactId === 'create' && !options.change;
+      if (options.preset !== undefined && !isCreate) {
+        throw new Error(
+          '--preset works only with: openspec instructions create. A change already has its preset or schema.'
+        );
+      }
+      if (isCreate) {
+        await createInstructionsCommand(options);
+      } else if (artifactId === 'apply') {
         await applyInstructionsCommand(options);
       } else if (artifactId === 'archive') {
         await archiveInstructionsCommand(options);
@@ -754,6 +864,32 @@ program
       }
     } catch (error) {
       await failWithError(error, { enabled: options.json, fallbackCode: 'change_error' });
+      process.exit(1);
+    }
+  });
+
+// Lifecycle command group
+const lifecycleCmd = program
+  .command('lifecycle')
+  .description('Inspect lifecycle actions configured for workflow hooks');
+
+lifecycleCmd
+  .command('actions')
+  .description('List lifecycle actions by hook (read-only; runs nothing)')
+  .option('--at <hook>', 'Show the actions for one hook, in trigger order')
+  .option('--json', 'Output as JSON')
+  .option('--store <id>', STORE_OPTION_DESCRIPTION)
+  .addOption(hiddenStorePathOption())
+  .action(async (options: LifecycleActionsOptions) => {
+    try {
+      const { lifecycleActionsCommand } = await import('../commands/lifecycle.js');
+      await lifecycleActionsCommand(options);
+    } catch (error) {
+      await failWithError(error, {
+        enabled: options.json,
+        payload: options.at !== undefined ? { hook: options.at } : undefined,
+        fallbackCode: 'lifecycle_error',
+      });
       process.exit(1);
     }
   });
@@ -803,7 +939,8 @@ newCmd
   .description('Create a new change directory')
   .option('--description <text>', 'Description to add to README.md')
   .option('--goal <text>', 'Optional goal metadata to store with the change')
-  .option('--schema <name>', `Workflow schema to use (default: ${DEFAULT_SCHEMA})`)
+  .option('--preset <name>', 'Linked preset to use (default: the first linked preset)')
+  .option('--schema <name>', `Workflow schema to use, with no preset (default: ${DEFAULT_SCHEMA})`)
   .option('--json', 'Output as JSON')
   .option('--store <id>', STORE_OPTION_DESCRIPTION)
   .addOption(hiddenStorePathOption())

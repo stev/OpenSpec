@@ -22,7 +22,7 @@ describe('pnpm workspace configuration', () => {
       .filter((key) => key.startsWith('esbuild@'))
       .map((key) => key.slice('esbuild@'.length));
 
-    expect(workspace.packages).toEqual(['.']);
+    expect(workspace.packages).toBeUndefined();
     expect(esbuildVersions).toHaveLength(1);
     expect(workspace.allowBuilds).toEqual({
       [`esbuild@${esbuildVersions[0]}`]: true,
@@ -54,16 +54,38 @@ describe('pnpm workspace configuration', () => {
     expect(workspace.overrides).toEqual(lockfile.overrides);
   });
 
+  it('previews the built site without a server dependency', () => {
+    const packageJson = readJson('website/package.json');
+    const lockfile = readYaml('website/pnpm-lock.yaml');
+
+    // `pnpm start` ran `serve`, whose dev-only tree kept publishing advisories
+    // into the site's graph — four of them (brace-expansion x3, fast-uri) turned
+    // the Security workflow red on `main` and had to be pinned by hand, for code
+    // that never reached the published site. A first-party preview script has no
+    // tree to audit. Re-adding a server dependency means taking that back on
+    // purpose, so it should update this test too.
+    expect(packageJson.scripts.start).toBe('node scripts/preview.mjs');
+    expect(fs.existsSync(path.join(projectRoot, 'website/scripts/preview.mjs'))).toBe(true);
+    const serverPackages = Object.keys(lockfile.packages).filter((key) =>
+      /^(serve|serve-handler)@/.test(key)
+    );
+    expect(serverPackages).toEqual([]);
+  });
+
   it('includes install policy changes in Nix and security validation', () => {
     const flake = fs.readFileSync(path.join(projectRoot, 'flake.nix'), 'utf8');
-    const ci = fs.readFileSync(path.join(projectRoot, '.github/workflows/ci.yml'), 'utf8');
+    // Which changed files send a CI run through the Nix build.
+    const classifier = fs.readFileSync(
+      path.join(projectRoot, 'scripts/ci/classify-changes.mjs'),
+      'utf8'
+    );
     const security = fs.readFileSync(
       path.join(projectRoot, '.github/workflows/security.yml'),
       'utf8'
     );
 
     expect(flake).toContain('./pnpm-workspace.yaml');
-    expect(ci).toContain("- 'pnpm-workspace.yaml'");
+    expect(classifier).toContain("'pnpm-workspace.yaml',");
     expect(security).toContain("- '**/pnpm-workspace.yaml'");
   });
 });

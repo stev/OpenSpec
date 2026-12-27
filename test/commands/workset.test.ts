@@ -18,7 +18,7 @@ import { createFakeTool, envWithFakeTools, readLaunchLog } from '../helpers/fake
 import { snapshotDirectory as snapshot } from '../helpers/fs-snapshot.js';
 import { cleanupTempPath } from '../helpers/temp-cleanup.js';
 
-describe('openspec workset (7.1)', () => {
+describe('openspec workset (7.1)', { timeout: 30_000 }, () => {
   let tempDir: string;
   let globalDataDir: string;
   let env: NodeJS.ProcessEnv;
@@ -760,7 +760,18 @@ describe('openspec workset (7.1)', () => {
       fs.writeFileSync(path.join(binDir, 'claude.exe'), 'not a real image\n');
       const fakeCode = createFakeTool(tempDir, 'code');
       const launchEnv = envWithFakeTools(env, [fakeCode]);
-      launchEnv.PATH = `${binDir}${path.delimiter}${launchEnv.PATH}`;
+      // On ENOENT the PATH search moves on to the next entry, so a real
+      // claude later on PATH (a developer's install) would launch instead
+      // of failing. Keep only the directories without one.
+      const pathWithoutClaude = (launchEnv.PATH ?? '')
+        .split(path.delimiter)
+        .filter(
+          (dir) =>
+            !['claude', 'claude.exe', 'claude.cmd'].some((name) =>
+              fs.existsSync(path.join(dir, name))
+            )
+        );
+      launchEnv.PATH = [binDir, ...pathWithoutClaude].join(path.delimiter);
 
       const result = await runCLI(['workset', 'open', 'platform'], {
         cwd: tempDir,

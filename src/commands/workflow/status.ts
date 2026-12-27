@@ -4,7 +4,7 @@
  * Displays artifact completion status for a change.
  */
 
-import ora from 'ora';
+import type { Ora } from 'ora';
 import chalk from 'chalk';
 import { getChangeDir } from '../../core/planning-home.js';
 import {
@@ -80,7 +80,11 @@ export async function statusCommand(options: StatusOptions): Promise<void> {
     return;
   }
 
-  const spinner = options.json ? undefined : ora('Loading change status...').start();
+  let spinner: Ora | undefined;
+  if (!options.json) {
+    const { default: ora } = await import('ora');
+    spinner = ora('Loading change status...').start();
+  }
 
   try {
     const planningHome = toPlanningHome(root);
@@ -251,6 +255,9 @@ export function printStatusText(status: ChangeStatus, options: PrintStatusTextOp
 
   console.log(`Change: ${status.changeName}`);
   console.log(`Schema: ${status.schemaName}`);
+  if (status.preset) {
+    console.log(`Preset: ${status.preset}`);
+  }
   if (status.warnings) {
     for (const warning of status.warnings) {
       console.log(chalk.yellow(`Warning: ${warning}`));

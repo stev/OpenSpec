@@ -3,7 +3,7 @@ import { promises as fs, realpathSync } from 'fs';
 import path from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'node:child_process';
-import { runCLI, cliProjectRoot } from '../helpers/run-cli.js';
+import { runCLI, cliProjectRoot, testBinary } from '../helpers/run-cli.js';
 import { isolatedGitEnv } from '../helpers/store-git.js';
 import { AI_TOOLS } from '../../src/core/config.js';
 import { getGlobalDataDir, registerStore } from '../../src/core/index.js';
@@ -95,6 +95,18 @@ describe('openspec CLI e2e basics', () => {
     expect(normalizedOutput).toContain('--language <language>');
   });
 
+  it('shows maintenance-mode guidance in archive help', async () => {
+    const result = await runCLI(['archive', '--help']);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe('');
+
+    const normalizedOutput = result.stdout.replace(/\s+/g, ' ').trim();
+    expect(normalizedOutput).toContain('Archive a completed change and update main specs');
+    expect(normalizedOutput).toContain('deterministic spec merge is in maintenance mode');
+    expect(normalizedOutput).toContain('Existing CLI workflows remain supported');
+    expect(normalizedOutput).toContain('https://github.com/Fission-AI/OpenSpec/issues/2033');
+  });
+
   it('reports the package version', async () => {
     const pkgRaw = await fs.readFile(path.join(cliProjectRoot, 'package.json'), 'utf-8');
     const pkg = JSON.parse(pkgRaw);
@@ -104,6 +116,10 @@ describe('openspec CLI e2e basics', () => {
   });
 
   describe('version command', () => {
+    // From this checkout the CLI is a source install; the binary knows it is one.
+    const scope = testBinary ? 'standalone' : 'source';
+    const installRoot = testBinary ? path.dirname(testBinary) : cliProjectRoot;
+
     it('reports local version and source install details outside an OpenSpec project', async () => {
       const cwd = await fs.mkdtemp(path.join(tmpdir(), 'openspec-version-empty-'));
       tempRoots.push(cwd);
@@ -113,7 +129,7 @@ describe('openspec CLI e2e basics', () => {
       const result = await runCLI(['version'], { cwd });
 
       expect(result.exitCode).toBe(0);
-      expect(result.stdout).toBe(`OpenSpec ${pkg.version} (source)\n`);
+      expect(result.stdout).toBe(`OpenSpec ${pkg.version} (${scope})\n`);
       expect(result.stderr).toBe('');
     });
 
@@ -129,10 +145,10 @@ describe('openspec CLI e2e basics', () => {
         install: {
           location: expect.any(String),
           packageManager: null,
-          scope: 'source',
+          scope,
         },
       });
-      expect(await fs.realpath(output.install.location)).toBe(await fs.realpath(cliProjectRoot));
+      expect(await fs.realpath(output.install.location)).toBe(await fs.realpath(installRoot));
     });
 
     it('reports a disabled update check as data and exits successfully', async () => {
@@ -158,7 +174,7 @@ describe('openspec CLI e2e basics', () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(result.stdout).toMatch(/^OpenSpec \S+ \(source\)\nUpdate check disabled\.\n$/);
+      expect(result.stdout).toMatch(new RegExp(`^OpenSpec \\S+ \\(${scope}\\)\\nUpdate check disabled\\.\\n$`));
       expect(result.stderr).toBe('');
     });
 
@@ -444,11 +460,11 @@ describe('openspec CLI e2e basics', () => {
       expect(result.exitCode).toBe(0);
       expect(result.stdout).toContain('OpenSpec Setup Complete');
 
-      // Check that skills were created for multiple tools
+      // One shared copy every tool reads; Claude reaches it through a link.
       const claudeSkillPath = path.join(emptyProjectDir, '.claude/skills/openspec-explore/SKILL.md');
-      const cursorSkillPath = path.join(emptyProjectDir, '.cursor/skills/openspec-explore/SKILL.md');
+      const cursorSkillPath = path.join(emptyProjectDir, '.agents/skills/openspec-explore/SKILL.md');
       const minimaxSkillPath = path.join(
-        testHome,
+        emptyProjectDir,
         '.minimax/skills/openspec-explore/SKILL.md'
       );
       expect(await fileExists(claudeSkillPath)).toBe(true);
@@ -511,8 +527,10 @@ describe('openspec CLI e2e basics', () => {
         'utf-8'
       )).toBe('zed\n');
       const updatedSkill = await fs.readFile(skillPath, 'utf-8');
-      expect(updatedSkill).toContain('/openspec-explore');
-      expect(updatedSkill).not.toContain('$openspec-explore');
+      // The shared copy names skills plainly, right for every tool reading it.
+      expect(updatedSkill).toContain('capture the discussion as a change');
+      expect(updatedSkill).not.toContain('$openspec-');
+      expect(updatedSkill).not.toContain('/openspec-');
     });
 
     it('initializes with --tools none option', async () => {
@@ -526,7 +544,7 @@ describe('openspec CLI e2e basics', () => {
 
       // With --tools none, no tool skills should be created
       const claudeSkillPath = path.join(emptyProjectDir, '.claude/skills/openspec-explore/SKILL.md');
-      const cursorSkillPath = path.join(emptyProjectDir, '.cursor/skills/openspec-explore/SKILL.md');
+      const cursorSkillPath = path.join(emptyProjectDir, '.agents/skills/openspec-explore/SKILL.md');
 
       expect(await fileExists(claudeSkillPath)).toBe(false);
       expect(await fileExists(cursorSkillPath)).toBe(false);
@@ -631,7 +649,19 @@ describe('openspec CLI e2e basics', () => {
       const result = await runCLI(['archive', 'add-greeting', '--yes'], { cwd: projectDir });
 
       expect(result.exitCode).toBe(0);
+      expect(result.stderr).toBe('');
       expect(await fileExists(path.join(projectDir, 'openspec', 'specs', 'greeting', 'spec.md'))).toBe(true);
+    });
+
+    it('archives cleanly with --json --yes', async () => {
+      const projectDir = await prepareChange();
+      const result = await runCLI(['archive', 'add-greeting', '--json', '--yes'], {
+        cwd: projectDir,
+      });
+
+      expectJsonOnlyOutput(result);
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.archive?.change).toBe('add-greeting');
     });
 
     it('asks for a change name instead of exiting 0 without archiving', async () => {

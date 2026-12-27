@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import ora from 'ora';
+import type { Ora } from 'ora';
 import { stringify as stringifyYaml, parseDocument, isMap } from 'yaml';
 import {
   getSchemaDir,
@@ -19,6 +19,7 @@ import {
 import type { SchemaYaml, Artifact } from '../core/artifact-graph/types.js';
 import { resolveConfigFilePath } from '../core/project-config.js';
 import { FileSystemUtils } from '../utils/file-system.js';
+import { YamlEditError, changeSettings, replaceSetting } from '../utils/edit-yaml.js';
 
 /**
  * Schema source location type
@@ -436,12 +437,32 @@ async function prepareDefaultConfigUpdate(
         `Cannot set the default schema: ${path.basename(configPath)} must contain a YAML object`
       );
     }
-    config.set('schema', schemaName);
-    config.delete('defaultSchema');
+    let content: string;
+    try {
+      const source = originalContent.toString('utf-8');
+      if (config.has('schema')) {
+        content = replaceSetting(configPath, source, 'schema', 'schema', schemaName);
+        if (config.has('defaultSchema')) {
+          content = changeSettings(configPath, content, { defaultSchema: null });
+        }
+      } else {
+        content = changeSettings(
+          configPath,
+          source,
+          { schema: stringifyYaml({ schema: schemaName }), defaultSchema: null },
+          { add: 'after-last' }
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof YamlEditError)) throw error;
+      config.set('schema', schemaName); // For example, the config is written in braces.
+      config.delete('defaultSchema');
+      content = config.toString();
+    }
 
     return {
       path: configPath,
-      content: Buffer.from(config.toString()),
+      content: Buffer.from(content),
       originalContent,
       originalMode: stats.mode,
     };
@@ -752,7 +773,11 @@ export async function schemaValidateCommand(name?: string, options?: { json?: bo
 }
 
 export async function schemaForkCommand(source: string, name?: string, options?: { json?: boolean; force?: boolean }): Promise<void> {
-  const spinner = options?.json ? null : ora();
+  let spinner: Ora | null = null;
+  if (!options?.json) {
+    const { default: ora } = await import('ora');
+    spinner = ora();
+  }
 
   try {
     const projectRoot = process.cwd();
@@ -1005,7 +1030,11 @@ export async function schemaInitCommand(
     force?: boolean;
   }
 ): Promise<void> {
-  const spinner = options?.json ? null : ora();
+  let spinner: Ora | null = null;
+  if (!options?.json) {
+    const { default: ora } = await import('ora');
+    spinner = ora();
+  }
 
   try {
     const projectRoot = process.cwd();
